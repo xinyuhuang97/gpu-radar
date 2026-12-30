@@ -1,4 +1,4 @@
-"""Local read-only GPUHome watchlist. Never start the upstream automation engine."""
+"""GPUHome desk with opt-in local rental control. Never start the upstream automation engine."""
 import argparse
 import csv
 import json
@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import gpuhome as gp
 from .workflow import Workflow
+from . import rental
 
 WEB = Path(__file__).resolve().parents[1] / 'web' / 'desk'
 ASSETS = {'/': ('index.html', 'text/html'), '/desk.css': ('desk.css', 'text/css'),
@@ -32,36 +33,24 @@ def keychain():
         return ''
 
 
-def notify(count, price):
-    # Only numbers enter the system notification. No provider text or credentials.
-    msg = f'智川云有 {count} 个单卡配置符合条件，最低 ¥{price:.2f}/时。请在面板核对。'
+def notify(count, price, target):
+    msg = f'{target} × 1 · 智川云有 {count} 种配置，最低 ¥{price:.2f}/时。请在面板核对。'
+    message(msg)
+
+
+def message(msg):
     try:
-        subprocess.run(['/usr/bin/osascript', '-e',
-                        f'display notification "{msg}" with title "GPU Radar"'],
+        subprocess.run(['/usr/bin/osascript', '-e', 'on run argv', '-e',
+                        'display notification (item 1 of argv) with title "GPU Radar"',
+                        '-e', 'end run', msg],
                        timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         pass
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
 def inventory(token):
-    # Do not start browser import, read upstream credentials or follow redirects.
-    opener = urllib.request.build_opener(NoRedirect())
     def read(path):
-        request = urllib.request.Request(gp.API_ORIGIN + path, headers={
-            'Authorization': 'Bearer ' + token, 'Accept': 'application/json',
-            'Origin': gp.WEB_ORIGIN, 'Referer': gp.WEB_ORIGIN + '/console/instances/list'})
-        with opener.open(request, timeout=15) as response:
-            payload = json.load(response)
-        if payload.get('code') not in (0, 200, '0', 'Success'):
-            if gp._auth_like(payload.get('code'), str(payload.get('msg'))):
-                raise gp.GpAuthError('auth')
-            raise gp.GpError('api')
-        data = payload.get('data')
+        data = rental.request(token, path)
         if not isinstance(data, list):
             raise gp.GpError('unexpected schema')
         return data
@@ -78,7 +67,17 @@ def inventory(token):
 def model_name(name):
     value = re.sub(r'[\s_-]+', '', name.upper())
     value = re.sub(r'^(?:NVIDIA)?(?:GEFORCE)?(?:RTX)?', '', value)
-    return re.sub(r'(?<=5090)\(?32GB?\)?$', '', value)
+    value = re.sub(r'\(?(\d+)GB?\)?$', r'\1G', value)
+    return {'509032G': '5090', '409024G': '4090', '309024G': '3090'}.get(value, value)
+
+
+def gpu_target(name):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,62}', name):
+        raise ValueError('请使用具体的显卡型号')
+    name = ' '.join(name.split())
+    if not any(c.isdigit() for c in name):
+        raise ValueError('请使用具体的显卡型号')
+    return 'RTX ' + name if re.fullmatch(r'[2345]0[5-9]0', name) else name
 
 
 def catalog(products, centers, target):
@@ -118,6 +117,7 @@ def shortlist(products, centers, target, limit, cores, selected=(), minimum=1):
                 if rows:
                     row = rows[0]
                     safe.append(dict(key=row['key'], name=row['gpu_name'], center=row['dc_name'],
+                                     sku=str(sku.get('gpu_sku_code') or ''),
                                      cpu=int(vcpu), ram=row['mem_per_gpu_gb'], count=row['nodes_left'],
                                      price=row['price_total'], url=gp.create_url(row)))
             except (TypeError, ValueError, KeyError, OverflowError):
@@ -126,7 +126,10 @@ def shortlist(products, centers, target, limit, cores, selected=(), minimum=1):
 
 
 class Watch:
-    def __init__(self, cfg):
+    def __init__(self, cfg, book=None):
+        self.book = book
+        self.image = None
+        self.submitting = False
         self.target = cfg['target']
         self.hours = cfg['hours']
         self.cores = int(cfg['min_vcpu'])
@@ -142,20 +145,28 @@ class Watch:
         self.note = '未启动'
         self.rows = []
         self.last = None
+        self.revision = 0
 
     def snapshot(self):
         with self.lock:
             return dict(target=self.target, limit=self.limit, cores=self.cores, hours=self.hours,
                         active=not self.event.is_set(), interval=self.interval, note=self.note,
                         rows=self.rows, last=self.last, selected=self.selected, minimum=self.minimum,
-                        catalog=self.catalog, alert=self.alert)
+                        catalog=self.catalog, alert=self.alert, revision=self.revision,
+                        auto=bool(self.image and not self.event.is_set()), image=self.image,
+                        submitting=self.submitting, order=self.book.receipt if self.book else {})
 
     def stop(self):
         with self.lock:
+            if self.submitting:
+                raise ValueError('已开始提交，请核对结果，停止监控无法撤单')
+            self.revision += 1
             self.event.set()
             self.note, self.rows, self.last = '已停止', [], None
 
-    def start(self, limit, cores, selected=None, minimum=1, interval=None, alert=True):
+    def start(self, limit, cores, selected=None, minimum=1, interval=None, alert=True,
+              target=None, replace_revision=None, once=False, image=None, after=None):
+        target = gpu_target(self.target if target is None else target)
         selected = [] if selected is None else selected
         interval = self.interval if interval is None else interval
         if (not isinstance(selected, list) or any(type(i) is not int or i <= 0 for i in selected)
@@ -166,14 +177,83 @@ class Watch:
                 and limit == round(limit, 2)):
             raise ValueError('请核对限价和 vCPU 数量')
         with self.lock:
+            if self.submitting:
+                raise ValueError('正在提交订单，不能变更条件')
+            if image is not None:
+                if not self.book or type(image) is not int or image <= 0:
+                    raise ValueError('请核对镜像与租用权限')
+                self.book.check_previous(after)
+            if once:
+                self.target, self.limit, self.cores = target, limit, cores
+                self.selected, self.minimum = selected, minimum
+                return
             if not self.event.is_set():
-                raise ValueError('请先停止再修改筛选条件')
+                if type(replace_revision) is not int or replace_revision != self.revision:
+                    raise ValueError('已有监控，请确认是否替换当前条件')
+                self.event.set()
+            if self.target != target:
+                self.catalog = []
+            self.target = target
+            self.image = image
+            self.revision += 1
             self.limit, self.cores = limit, cores
             self.selected, self.minimum, self.interval, self.alert = selected, minimum, interval, alert
             self.note = '正在读取钥匙串'
             self.event = threading.Event()
             self.rows, self.last = [], None
             threading.Thread(target=self.poll, args=(self.event,), daemon=True).start()
+
+    def rent(self, token, event, rows):
+        with self.lock:
+            if event.is_set():
+                return
+            image, limit, target = self.image, self.limit, self.target
+            cores, selected, minimum = self.cores, self.selected, self.minimum
+            self.note = '命中，正在复核下单条件'
+        try:
+            if not rental.public_image(token, image):
+                raise ValueError('未找到指定公共镜像，未下单')
+            before = rental.instances(token)
+            # Use a second inventory response, not the cached SKU or the UI price.
+            products = rental.request(token, '/api/v1/products/list')
+            again = shortlist(products, {}, target, limit, cores, selected, minimum)
+            by_key = {(x['key'], x['sku']): x for x in rows if x['sku']}
+            options = [x for x in again if (x['key'], x['sku']) in by_key]
+            if not by_key:
+                raise ValueError('库存缺少 SKU 编码，未下单')
+            if not options:
+                with self.lock:
+                    if not event.is_set():
+                        self.rows, self.note = [], '报价或库存变化，继续监控'
+                return
+            match = options[0]
+            match['center'] = by_key[match['key'], match['sku']]['center']
+            with self.lock:
+                if event.is_set():
+                    return
+                self.book.reserve(match, image, limit)
+                self.note, self.submitting = '正在提交单台按量订单', True
+        except Exception as exc:
+            with self.lock:
+                if event.is_set():
+                    return
+                self.note = (str(exc) if type(exc) is ValueError and str(exc).endswith('未下单')
+                             else '订单预检失败，未下单')
+                event.set()
+            message(self.note)
+            return
+        note = '订单状态待核对，已停止自动下单'
+        try:
+            record = self.book.submit(token, before)
+            note = {'listed':'已在实例列表确认新订单，请检查开机与计费',
+                    'accepted':'平台已受理，请核对实例与计费',
+                    'recheck':'发现可能对应的新实例，请核对订单'}.get(record['state'], note)
+        except Exception:
+            pass
+        with self.lock:
+            self.submitting, self.note, self.rows = False, note, []
+            event.set()
+        message(f'{target} · {note}')
 
     def poll(self, event):
         token = keychain()
@@ -216,17 +296,19 @@ class Watch:
                     delay = self.interval
                     self.last = time.time()
                     self.note = '监控中'
-            if not failed:
+            if not failed and self.image and rows:
+                self.rent(token, event, rows)
+            elif not failed:
                 fresh = [r for r in rows if r['key'] not in previous]
                 previous = {r['key'] for r in rows}
                 if fresh and self.alert and not event.is_set():
-                    notify(len(fresh), fresh[0]['price'])
+                    notify(len(fresh), fresh[0]['price'], self.target)
             if event.wait(delay):
                 return
 
 
-def server(workflow, port):
-    watch = Watch(workflow.cfg)
+def server(workflow, port, book=None):
+    watch = Watch(workflow.cfg, book)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -260,7 +342,9 @@ def server(workflow, port):
                 name, mime = ASSETS[url.path]
                 return self.send(200, (WEB / name).read_bytes(), mime)
             if url.path == '/health':
-                return self.send(200, {'service': 'gpu-radar-desk'})
+                return self.send(200, {'service': 'gpu-radar-desk', 'watch_api': 2, 'rental_control': book is not None})
+            if url.path == '/api/watch':
+                return self.send(200, watch.snapshot())
             if url.path == '/api/state':
                 run = urllib.parse.parse_qs(url.query).get('run', [None])[0]
                 try:
@@ -278,17 +362,24 @@ def server(workflow, port):
                 if not 1 <= n <= 4096:
                     return self.send(400, {})
                 body = json.loads(self.rfile.read(n))
-                if self.path == '/api/start':
-                    watch.start(float(body['limit']), int(str(body['cores'])), body.get('selected'),
-                                body.get('minimum', 1), body.get('interval'), body.get('alert', True))
+                if not isinstance(body, dict):
+                    return self.send(400, {})
+                if self.path in ('/api/start', '/api/check', '/api/rent'):
+                    paid = self.path == '/api/rent'
+                    if paid and (not book or not book.authorize(self.headers.get('X-Radar-Key'))):
+                        return self.send(403, dict(error='仅接受本机专用租用指令'))
+                    if paid and (not body.get('target') or not body.get('image')):
+                        return self.send(400, dict(error='缺少型号或公共镜像'))
+                    once = self.path == '/api/check'
+                    target_watch = Watch(workflow.cfg) if once else watch
+                    target_watch.start(float(body['limit']), int(str(body['cores'])), body.get('selected'),
+                                       body.get('minimum', 1), body.get('interval'), body.get('alert', True),
+                                       body.get('target'), body.get('replace_revision'), once=once,
+                                       image=body.get('image') if paid else None, after=body.get('after'))
+                    if once:
+                        return self.read_inventory(target_watch)
                 elif self.path == '/api/catalog':
-                    token = keychain()
-                    if not token:
-                        return self.send(400, dict(error='请先用「GPU 凭证」配置钥匙串'))
-                    try:
-                        return self.send(200, catalog(*inventory(token), watch.target))
-                    except Exception:
-                        return self.send(503, dict(error='机房查询失败，请检查凭证和网络'))
+                    return self.read_inventory(watch, catalog_only=True)
                 elif self.path == '/api/stop':
                     watch.stop()
                 elif self.path == '/api/verify':
@@ -299,13 +390,35 @@ def server(workflow, port):
             except (csv.Error, OSError, KeyError, TypeError, ValueError, OverflowError) as e:
                 self.send(400, dict(error=str(e) if type(e) is ValueError else '请求或校验失败'))
 
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        def read_inventory(self, request_watch, catalog_only=False):
+            token = keychain()
+            if not token:
+                return self.send(400, dict(error='请先用「GPU 凭证」配置钥匙串'))
+            try:
+                products, centers = inventory(token)
+                s = request_watch.snapshot()
+                places = catalog(products, centers, s['target'])
+                if catalog_only:
+                    return self.send(200, places)
+                s.update(catalog=places, last=time.time(), note='单次查询完成', alert=False,
+                         rows=shortlist(products, centers, s['target'], s['limit'], s['cores'],
+                                        s['selected'], s['minimum']))
+                return self.send(200, s)
+            except Exception:
+                return self.send(503, dict(error='查询失败，请检查凭证和网络'))
+
+    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    if book:
+        book.activate()
+    return httpd
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config')
     parser.add_argument('--port', type=int, default=8921)
+    parser.add_argument('--rental-dir', type=Path)
     options = parser.parse_args()
-    with server(Workflow(options.config), options.port) as httpd:
+    book = rental.RentalBook(options.rental_dir) if options.rental_dir else None
+    with server(Workflow(options.config), options.port, book) as httpd:
         httpd.serve_forever()

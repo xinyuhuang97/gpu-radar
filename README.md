@@ -1,6 +1,6 @@
 # GPU Radar
 
-> 此分支另附 [macOS 实验工作台](docs/desk.md)，独立启动，支持智川云单卡筛选、钥匙串凭证和本地实验账本。下文为上游原有功能，启动入口与权限不同。
+> 此分支另附 [macOS 实验工作台](docs/desk.md)，独立启动，支持智川云单卡筛选、钥匙串凭证和本地实验账本。另有需要本机授权的单次自动租用模式。下文为上游原有功能，启动入口与权限不同。
 
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-18181b?style=flat-square)](https://linux.do)
 [![License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)

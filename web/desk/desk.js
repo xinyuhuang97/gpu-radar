@@ -15,7 +15,7 @@ let options, draft, places = [];
 const storageKey = 'gpu-radar-prefs-v1';
 function summary() {
   const n = options.selected.length;
-  el('poll').textContent = (n ? n + ' 个机房' : '全部机房') + ' · 每 ' + options.interval + ' 秒 · 手动下单';
+  el('poll').textContent = (n ? n + ' 个机房' : '全部机房') + ' · 每 ' + options.interval + (current.auto ? ' 秒 · 自动租一台' : ' 秒 · 仅提醒');
 }
 let current, checking = false, pending = false, stamp, revision = 0;
 function estimate() {
@@ -24,12 +24,17 @@ function estimate() {
   el('estimate').textContent = h[0] + '–' + h[1] + ' 小时按限价估算 ¥' + (rate*h[0]).toFixed(2) + '–' + (rate*h[1]).toFixed(2) + '，另计存储等费用';
 }
 function watch(w) {
-  if (!current || w.active) {
+  const changed = current && (current.target !== w.target || current.revision !== w.revision);
+  if (changed) {
+    places = [];
+    if (el('drawer').open) el('drawer').close();
+  }
+  if (!current || w.active || changed) {
     el('limit').value = w.limit.toFixed(2);
     el('cores').value = w.cores;
   }
   if (w.catalog.length && !el('drawer').open) places = w.catalog;
-  if (!current || w.active) {
+  if (!current || w.active || changed) {
     options = {interval:w.interval, minimum:w.minimum, selected:w.selected, alert:w.alert};
     if (!current && !w.active) {
       try {
@@ -44,8 +49,17 @@ function watch(w) {
   }
   current = w;
   el('target').textContent = w.target + ' × 1';
-  el('toggle').textContent = w.active ? '停止监控' : '开始监控';
-  el('toggle').disabled = pending;
+  el('toggle').textContent = w.active ? (w.auto ? '取消自动租用' : '停止监控') : '开始提醒';
+  el('liveMode').textContent = w.auto ? '命中自动租用' : '仅提醒';
+  el('liveMode').classList.toggle('paid', w.auto);
+  const order = w.order;
+  el('receipt').hidden = !order?.id;
+  if (order?.id) {
+    const state = {pending:'待核实', unknown:'状态未知，请核对平台', accepted:'平台已受理', listed:'已发现新增实例', recheck:'疑似已创建，需核实'};
+    el('orderDetails').textContent = [new Date(order.at*1000).toLocaleString(), order.model + ' × 1', order.center,
+      '提交前报价 ¥' + order.quote.toFixed(2) + '/时', state[order.state], order.instance].filter(Boolean).join(' · ');
+  }
+  el('toggle').disabled = pending || w.submitting;
   el('limit').disabled = el('cores').disabled = w.active;
   el('note').textContent = w.note;
   el('last').textContent = w.last ? '上次成功 ' + new Date(w.last*1000).toLocaleTimeString() : '';
@@ -55,7 +69,7 @@ function watch(w) {
   el('count').textContent = w.active && w.note === '监控中' ? w.rows.length + ' 种配置' : '—';
   el('cards').replaceChildren();
   if (!w.rows.length) {
-    const msg = !w.active ? '启动后查询库存，有符合条件的机器时发送本机提醒。' :
+    const msg = w.auto ? '命中后复核报价并下单，自动停止盯卡。租用后持续计费，需手动释放。' : !w.active ? '启动后查询库存，有符合条件的机器时发送本机提醒。' :
       w.note === '监控中' ? '当前暂无满足全部条件的单卡配置。' : w.note;
     const p = node('p', msg);
     p.className = 'empty';
@@ -66,7 +80,8 @@ function watch(w) {
     item.className = 'offer';
     info.append(node('b', r.center + ' · ' + r.name), node('p', r.cpu + ' vCPU · ' + (r.ram || '未知') + ' GB 内存 · 余 ' + r.count + ' 台'));
     link.href = r.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
-    item.append(info, node('b', '¥' + r.price.toFixed(2) + ' / 时'), link);
+    item.append(info, node('b', '¥' + r.price.toFixed(2) + ' / 时'));
+    if (!w.auto) item.append(link);
     el('cards').append(item);
   }
 }

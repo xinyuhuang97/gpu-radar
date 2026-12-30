@@ -77,3 +77,6 @@ dialog input[type=checkbox]{accent-color:var(--green);width:20px;height:20px}
 #places button[aria-pressed=true]{background:#126350;color:#fff;border-color:#064a3e}
 #clear{border:0}
 @media(max-width:650px){#toggle,#settings{width:auto;flex:1 1 35%}}
+
+#liveMode.paid{background:#ffe1ae;color:#703b04}
+#orderDetails{margin-top:8px;font-size:14px;overflow-wrap:anywhere}
