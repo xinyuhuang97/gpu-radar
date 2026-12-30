@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPU Radar · 实验工作台</title><link href="/desk.css" rel="stylesheet">
+<script defer src="/desk.js"></script>
+</head>
+<body>
+<header><div class="bar"><div class="brand"><span class="mark"></span>GPU Radar</div>
+<div class="lock">本机工作台 <span>只读云端</span></div></div></header>
+<main>
+<section class="hero">
+<div class="scope" aria-hidden="true"><b></b></div>
+<div class="intro"><div class="eyebrow">GPUHOME &nbsp; / &nbsp; 智川云</div>
+<h1 id="target">单卡库存</h1>
+<p class="status"><span id="lamp"></span><strong id="note" aria-live="polite">载入中</strong> <span id="last"></span></p></div>
+<div class="filters">
+<label>整机上限 · 元 / 时<input id="limit" type="number" min="0.01" max="10000" step="0.01" required></label>
+<label>最低 vCPU<input id="cores" type="number" min="1" max="256" step="1" required></label>
+<button id="toggle" disabled>开始监控</button>
+<button id="settings">监控配置</button>
+</div>
+<div class="foot"><span id="estimate"></span><span id="poll"></span></div>
+</section>
+<div class="box inventory">
+<div class="title"><h2>可用单卡 <small id="count">—</small></h2>
+<a href="https://gpuhome.cc/" target="_blank" rel="noopener noreferrer">智川云官网 ↗</a></div>
+<div id="cards"></div>
+<details id="help"><summary>首次配置与提醒</summary>
+<p>在 Mac 钥匙串中保存智川云凭证。使用项目快捷命令「GPU 凭证」或在项目终端执行下方命令，按系统提示输入。请勿在聊天中粘贴凭证。</p>
+<code>/usr/bin/security add-generic-password -U -s gpu-radar.gpuhome.cc -a workspace -w</code>
+<p>点击开始监控或读取机房时才会联网。库存新增时尝试发送 macOS 本机通知，关闭标签页后仍可继续监控。请核实实际物理核、磁盘、镜像和订单总价。平台上的租赁和释放均需手动操作。</p>
+</details></div>
+<section class="box">
+<div class="title"><h2 id="title">实验账本</h2><span id="pin"></span></div>
+<div id="runs"><select id="batch" aria-label="结果批次"></select><span id="phase"></span></div>
+<div id="stages"></div>
+<div class="bottom"><div><b>同步验收</b><p id="checks">核对唯一键与 SHA-256，再独立复核统计和实例 ID。</p></div><button id="verify" disabled>校验本地副本</button></div>
+</section>
+<p class="tip">GPU 生成结束后仍有 CPU 任务。请在全部结果同步、复核及授权后手动释放，并确认计费已停止。</p>
+<div role="alert" id="error"></div>
+</main>
+<dialog id="drawer" aria-labelledby="settingsTitle">
+<div class="title"><h2 id="settingsTitle">智川云监控配置</h2><button id="close" aria-label="关闭">×</button></div>
+<p id="mode"></p>
+<section>
+<div class="title"><b>按机房选卡</b><button id="load">读取机房</button></div>
+<p id="loading" aria-live="polite"></p>
+<div id="places"></div>
+<p id="models"></p>
+<div class="title"><span id="chosen"></span><button id="clear">不限机房</button></div>
+</section>
+<section>
+<b>筛选与提醒</b>
+<label>轮询间隔（秒）<input id="seconds" type="number" min="5" max="600" step="1" required></label>
+<label>每种配置最少空闲节点<input id="minimum" type="number" min="1" max="999" step="1" required></label>
+<label>macOS 到货提醒<input type="checkbox" id="alert"></label>
+<p>空闲节点表示当前库存。只筛选单卡，按整机时价限制，订单由你确认。</p>
+</section>
+<button id="save">保存配置</button>
+</dialog>
+</body></html>
