@@ -4,60 +4,9 @@ import os
 import re
 import secrets
 import time
-import urllib.request
 from pathlib import Path
 
-from . import gpuhome as gp
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
-def request(token, path, payload=None):
-    req = urllib.request.Request(gp.API_ORIGIN + path, headers={
-        'Authorization': 'Bearer ' + token, 'Accept': 'application/json',
-        'Content-Type': 'application/json', 'Origin': gp.WEB_ORIGIN,
-        'Referer': gp.WEB_ORIGIN + '/console/instances/list'},
-        data=json.dumps(payload).encode() if payload is not None else None)
-    with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
-        result = json.load(response)
-    if result.get('code') not in (0, 200, '0', 'Success'):
-        if gp._auth_like(result.get('code'), str(result.get('msg'))):
-            raise gp.GpAuthError('auth')
-        raise gp.GpError('api')
-    return result.get('data')
-
-
-def public_image(token, image_id):
-    catalog = request(token, '/api/v1/images/public/display_list')
-    return any(str(v.get('image_id')) == str(image_id) for group in catalog
-               for v in group.get('display_versions', []))
-
-
-def instances(token):
-    result = request(token, '/api/v1/jupyter/list_notebook?page_no=1&page_size=100')
-    rows = result['dataList']
-    if not isinstance(rows, list):
-        raise ValueError('无法确认已有实例')
-    return {str(x.get('instance_uuid') or x.get('instance_id')): x for x in rows
-            if x.get('instance_uuid') or x.get('instance_id')}
-
-
-def create(token, sku, image):
-    # This endpoint has no quoted-price lock. Verify the quote immediately before calling.
-    return request(token, '/api/v1/order/create', {
-        'product_sku_code':sku, 'pay_type':'usetime', 'gpu_num':1,
-        'image_id':image, 'self_image_id':0,
-    })
-
-
-def read_receipt_id(result):
-    if not isinstance(result, dict):
-        return ''
-    return str(result.get('instance_uuid') or result.get('webide_instance_uuid')
-               or result.get('instance_id') or '')
+from . import orca_market
 
 
 class RentalBook:
@@ -99,29 +48,13 @@ class RentalBook:
                             quote=row['price'], limit=limit, image=image, instance='')
         self.write(self.path, json.dumps(self.receipt))
 
-    def submit(self, token, before):
-        # No second POST even if the first reply is lost. The pending record survives crashes.
-        record = self.receipt
-        state = 'unknown'
-        instance = ''
+    def submit(self, prepared):
+        # Never replay a possible click. A crash leaves the durable pending receipt.
         try:
-            result = create(token, record['sku'], record['image'])
-            state = 'accepted'
-            instance = read_receipt_id(result)
+            state = orca_market.purchase(prepared)
         except Exception:
-            pass
-        try:
-            current = instances(token)
-            added = [uid for uid, row in current.items() if uid not in before
-                     and row.get('product_sku_code') == record['sku']
-                     and str(row.get('req_gpu_count')) == '1'
-                     and (not instance or instance in (uid, str(row.get('instance_id'))))]
-            if len(added) == 1:
-                instance = added[0]
-                state = 'listed' if state == 'accepted' else 'recheck'
-        except Exception:
-            pass
-        updated = dict(record, state=state, instance=instance)
+            state = 'unknown'
+        updated = dict(self.receipt, state=state)
         self.write(self.path, json.dumps(updated))
         self.receipt = updated
         return updated

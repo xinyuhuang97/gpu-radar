@@ -7,30 +7,16 @@ import re
 import subprocess
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import gpuhome as gp
 from .workflow import Workflow
-from . import rental
+from . import rental, orca_market
 
 WEB = Path(__file__).resolve().parents[1] / 'web' / 'desk'
 ASSETS = {'/': ('index.html', 'text/html'), '/desk.css': ('desk.css', 'text/css'),
           '/desk.js': ('desk.js', 'text/javascript')}
-
-
-def keychain():
-    try:
-        result = subprocess.run(
-            ['/usr/bin/security', 'find-generic-password', '-s', 'gpu-radar.gpuhome.cc',
-             '-a', 'workspace', '-w'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=15, check=True)
-        return result.stdout.decode().strip()
-    except (subprocess.SubprocessError, OSError, UnicodeError):
-        return ''
 
 
 def notify(count, price, target):
@@ -48,20 +34,8 @@ def message(msg):
         pass
 
 
-def inventory(token):
-    def read(path):
-        data = rental.request(token, path)
-        if not isinstance(data, list):
-            raise gp.GpError('unexpected schema')
-        return data
-    products = read('/api/v1/products/list')
-    try:
-        centers = read('/api/v1/data_center/tag?d_type=all')
-        mapping = {int(dc['data_center_id']): {'name': str(dc['data_center_name'])}
-                   for dc in centers}
-    except (OSError, gp.GpError, KeyError, TypeError, ValueError):
-        mapping = {}
-    return products, mapping
+def inventory():
+    return orca_market.market.inventory()
 
 
 def model_name(name):
@@ -112,14 +86,13 @@ def shortlist(products, centers, target, limit, cores, selected=(), minimum=1):
                         and cents.is_integer() and vcpu.is_integer() and vcpu >= cores
                         and int(sku['gpu_sku_id']) > 0 and int(sku['datacenter_id']) > 0):
                     continue
-                filters = dict(datacenters=selected, min_nodes=minimum)
-                rows = gp.build_candidates([dict(product, product_skus=[sku])], filters, centers)
-                if rows:
-                    row = rows[0]
-                    safe.append(dict(key=row['key'], name=row['gpu_name'], center=row['dc_name'],
-                                     sku=str(sku.get('gpu_sku_code') or ''),
-                                     cpu=int(vcpu), ram=row['mem_per_gpu_gb'], count=row['nodes_left'],
-                                     price=row['price_total'], url=gp.create_url(row)))
+                dc = int(sku['datacenter_id'])
+                if (selected and dc not in selected) or int(sku.get('nodes_left',0)) < minimum:
+                    continue
+                safe.append(dict(key=f"{dc}:{sku['gpu_sku_id']}", name=product['gpu_name'],
+                                 center=centers.get(dc,{}).get('name',f'机房 {dc}'),
+                                 cpu=int(vcpu), ram=int(sku.get('mem_per_gpu') or 0)//2**30,
+                                 price=cents/100, url=orca_market.ORIGIN + '/market'))
             except (TypeError, ValueError, KeyError, OverflowError):
                 continue
     return sorted(safe, key=lambda c: (c['price'], -c['cpu'], c['key']))
@@ -134,7 +107,7 @@ class Watch:
         self.hours = cfg['hours']
         self.cores = int(cfg['min_vcpu'])
         self.limit = float(cfg['max_hourly'])
-        self.interval = max(int(cfg['interval']), 10)
+        self.interval = max(int(cfg['interval']), 5)
         self.selected, self.minimum, self.catalog = [], 1, []
         self.alert = True
         if self.cores < 1 or not 0 < self.limit <= 10000:
@@ -170,7 +143,7 @@ class Watch:
         selected = [] if selected is None else selected
         interval = self.interval if interval is None else interval
         if (not isinstance(selected, list) or any(type(i) is not int or i <= 0 for i in selected)
-                or type(minimum) is not int or not 1 <= minimum <= 999
+                or type(minimum) is not int or minimum != 1
                 or type(interval) is not int or not 5 <= interval <= 600 or type(alert) is not bool):
             raise ValueError('请核对机房、间隔和库存门槛')
         if not (math.isfinite(limit) and 0.01 <= limit <= 10000 and 1 <= cores <= 256
@@ -180,8 +153,8 @@ class Watch:
             if self.submitting:
                 raise ValueError('正在提交订单，不能变更条件')
             if image is not None:
-                if not self.book or type(image) is not int or image <= 0:
-                    raise ValueError('请核对镜像与租用权限')
+                if not self.book or type(image) is not int or image != 11:
+                    raise ValueError('自动租用仅支持已核对的 PyTorch 2.8.0 CUDA 12.8 基础镜像')
                 self.book.check_previous(after)
             if once:
                 self.target, self.limit, self.cores = target, limit, cores
@@ -198,36 +171,29 @@ class Watch:
             self.revision += 1
             self.limit, self.cores = limit, cores
             self.selected, self.minimum, self.interval, self.alert = selected, minimum, interval, alert
-            self.note = '正在读取钥匙串'
+            self.note = '正在读取智川云网页'
             self.event = threading.Event()
             self.rows, self.last = [], None
             threading.Thread(target=self.poll, args=(self.event,), daemon=True).start()
 
-    def rent(self, token, event, rows):
+    def rent(self, event, rows):
         with self.lock:
             if event.is_set():
                 return
             image, limit, target = self.image, self.limit, self.target
-            cores, selected, minimum = self.cores, self.selected, self.minimum
             self.note = '命中，正在复核下单条件'
         try:
-            if not rental.public_image(token, image):
-                raise ValueError('未找到指定公共镜像，未下单')
-            before = rental.instances(token)
-            # Use a second inventory response, not the cached SKU or the UI price.
-            products = rental.request(token, '/api/v1/products/list')
-            again = shortlist(products, {}, target, limit, cores, selected, minimum)
-            by_key = {(x['key'], x['sku']): x for x in rows if x['sku']}
-            options = [x for x in again if (x['key'], x['sku']) in by_key]
-            if not by_key:
-                raise ValueError('库存缺少 SKU 编码，未下单')
-            if not options:
+            match = dict(rows[0])
+            with orca_market.LOCK:
+                if event.is_set():
+                    return
+                prepared = orca_market.market.prepare(match, limit, image)
+            if not prepared:
                 with self.lock:
                     if not event.is_set():
                         self.rows, self.note = [], '报价或库存变化，继续监控'
                 return
-            match = options[0]
-            match['center'] = by_key[match['key'], match['sku']]['center']
+            match['sku'] = prepared[1]['sku']
             with self.lock:
                 if event.is_set():
                     return
@@ -238,14 +204,16 @@ class Watch:
                 if event.is_set():
                     return
                 self.note = (str(exc) if type(exc) is ValueError and str(exc).endswith('未下单')
+                             else '请通过 GPU 登录 重新登录，未下单' if isinstance(exc, orca_market.LoginRequired)
                              else '订单预检失败，未下单')
                 event.set()
             message(self.note)
             return
         note = '订单状态待核对，已停止自动下单'
         try:
-            record = self.book.submit(token, before)
-            note = {'listed':'已在实例列表确认新订单，请检查开机与计费',
+            record = self.book.submit(prepared)
+            note = {'manual':'订单需在智川云页面核对，未再次点击',
+                    'not_sent':'最终配置检查未通过，未点击下单',
                     'accepted':'平台已受理，请核对实例与计费',
                     'recheck':'发现可能对应的新实例，请核对订单'}.get(record['state'], note)
         except Exception:
@@ -256,26 +224,17 @@ class Watch:
         message(f'{target} · {note}')
 
     def poll(self, event):
-        token = keychain()
-        if not token:
-            with self.lock:
-                if not event.is_set():
-                    self.note = '未读取到凭证，请先配置钥匙串'
-                    event.set()
-            return
         previous = set()
         delay = self.interval
         while not event.is_set():
             failed = auth = False
             rows = []
             try:
-                products, centers = inventory(token)
+                products, centers = inventory()
                 places = catalog(products, centers, self.target)
                 rows = shortlist(products, centers, self.target, self.limit, self.cores,
                                  self.selected, self.minimum)
-            except urllib.error.HTTPError as e:
-                failed, auth = True, e.code in (401, 403)
-            except gp.GpAuthError:
+            except orca_market.LoginRequired:
                 failed = auth = True
             except Exception:
                 # Never put provider responses or request headers in UI, logs or notifications.
@@ -285,8 +244,9 @@ class Watch:
                     return
                 self.rows = rows
                 if auth:
-                    self.note = '认证失败，请更新钥匙串后再启动'
+                    self.note = '请通过 GPU 登录 进入智川云后重新启动'
                     event.set()
+                    threading.Thread(target=message,args=(self.note,),daemon=True).start()
                     return
                 if failed:
                     delay = min(600, max(30, delay * 2))
@@ -297,7 +257,7 @@ class Watch:
                     self.last = time.time()
                     self.note = '监控中'
             if not failed and self.image and rows:
-                self.rent(token, event, rows)
+                self.rent(event, rows)
             elif not failed:
                 fresh = [r for r in rows if r['key'] not in previous]
                 previous = {r['key'] for r in rows}
@@ -342,7 +302,7 @@ def server(workflow, port, book=None):
                 name, mime = ASSETS[url.path]
                 return self.send(200, (WEB / name).read_bytes(), mime)
             if url.path == '/health':
-                return self.send(200, {'service': 'gpu-radar-desk', 'watch_api': 2, 'rental_control': book is not None})
+                return self.send(200, {'service': 'gpu-radar-desk', 'watch_api': 3, 'source': 'orca-browser', 'rental_control': book is not None})
             if url.path == '/api/watch':
                 return self.send(200, watch.snapshot())
             if url.path == '/api/state':
@@ -391,11 +351,8 @@ def server(workflow, port, book=None):
                 self.send(400, dict(error=str(e) if type(e) is ValueError else '请求或校验失败'))
 
         def read_inventory(self, request_watch, catalog_only=False):
-            token = keychain()
-            if not token:
-                return self.send(400, dict(error='请先用「GPU 凭证」配置钥匙串'))
             try:
-                products, centers = inventory(token)
+                products, centers = inventory()
                 s = request_watch.snapshot()
                 places = catalog(products, centers, s['target'])
                 if catalog_only:
@@ -404,8 +361,10 @@ def server(workflow, port, book=None):
                          rows=shortlist(products, centers, s['target'], s['limit'], s['cores'],
                                         s['selected'], s['minimum']))
                 return self.send(200, s)
+            except orca_market.LoginRequired:
+                return self.send(401, dict(error='请通过 GPU 登录 进入智川云'))
             except Exception:
-                return self.send(503, dict(error='查询失败，请检查凭证和网络'))
+                return self.send(503, dict(error='读取库存失败，请检查 Orca 和官网页面'))
 
     httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     if book:

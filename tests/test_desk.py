@@ -31,8 +31,7 @@ class Inventory(unittest.TestCase):
                                        sku(nodes_left=0), sku(cpu_per_gpu=7)), {}, 'RTX 5090', 2.38, 8)
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]['price'], 2.38)
-        self.assertIn('gpu_count=1', hits[0]['url'])
-        self.assertTrue(hits[0]['url'].startswith('https://gpuhome.cc/market/create-instance?'))
+        self.assertEqual(hits[0]['url'], 'https://gpuhome.cc/market')
 
     def test_no_unknowns(self):
         for field in ('gpu_num', 'current_price', 'cpu_per_gpu', 'gpu_sku_id', 'datacenter_id'):
@@ -62,27 +61,25 @@ class Inventory(unittest.TestCase):
         for name in ('5090D', 'RTX 5090 Ti', 'RTX 4090'):
             self.assertFalse(desk.shortlist(products(sku(), name=name), {}, 'RTX5090', 3, 8))
 
-    def test_no_credentials_never_calls_cloud(self):
+    def test_login_required(self):
         watch = desk.Watch(CONFIG)
-        with patch.object(desk, 'keychain', return_value=''), patch.object(desk, 'inventory') as cloud:
+        with patch.object(desk, 'inventory', side_effect=desk.orca_market.LoginRequired), patch.object(desk, 'message'):
             watch.start(2.38, 8)
             self.assertTrue(watch.event.wait(2))
             self.assertFalse(watch.snapshot()['active'])
-            cloud.assert_not_called()
+            self.assertIn('登录',watch.snapshot()['note'])
 
     def test_notification_only_on_arrival(self):
         watch = desk.Watch(CONFIG)
         event = threading.Event()
         watch.event = event
         goods = (products(sku()), {})
-        with patch.object(desk, 'keychain', return_value='example-private-value'), \
-             patch.object(desk, 'inventory', side_effect=[goods, goods, ([], {}), goods]), \
+        with patch.object(desk, 'inventory', side_effect=[goods, goods, ([], {}), goods]), \
              patch.object(desk, 'notify') as notify, \
              patch.object(event, 'wait', side_effect=[False, False, False, True]), \
-             patch.object(desk.gp, 'create_order') as order:
+             patch.object(desk.orca_market, 'purchase') as order:
             watch.poll(event)
             self.assertEqual(notify.call_count, 2)
-            self.assertNotIn('example-private-value', json.dumps(watch.snapshot()))
             order.assert_not_called()
         watch.stop()
         self.assertFalse(watch.snapshot()['rows'])
@@ -90,11 +87,10 @@ class Inventory(unittest.TestCase):
     def test_late_result(self):
         watch = desk.Watch(CONFIG)
         watch.event = threading.Event()
-        def stopped(token):
+        def stopped():
             watch.stop()
             return products(sku()), {}
-        with patch.object(desk, 'keychain', return_value='secret'), \
-             patch.object(desk, 'inventory', side_effect=stopped), patch.object(desk, 'notify') as notify:
+        with patch.object(desk, 'inventory', side_effect=stopped), patch.object(desk, 'notify') as notify:
             watch.poll(watch.event)
             notify.assert_not_called()
             self.assertFalse(watch.snapshot()['rows'])

@@ -12,7 +12,7 @@ async function request(path, body) {
   return data;
 }
 let options, draft, places = [];
-const storageKey = 'gpu-radar-prefs-v1';
+const storageKey = 'gpu-radar-prefs-orca-1';
 function summary() {
   const n = options.selected.length;
   el('poll').textContent = (n ? n + ' 个机房' : '全部机房') + ' · 每 ' + options.interval + (current.auto ? ' 秒 · 自动租一台' : ' 秒 · 仅提醒');
@@ -55,7 +55,7 @@ function watch(w) {
   const order = w.order;
   el('receipt').hidden = !order?.id;
   if (order?.id) {
-    const state = {pending:'待核实', unknown:'状态未知，请核对平台', accepted:'平台已受理', listed:'已发现新增实例', recheck:'疑似已创建，需核实'};
+    const state = {pending:'待核实', unknown:'状态未知，请核对平台', accepted:'平台已受理', listed:'已发现新增实例', recheck:'疑似已创建，需核实',manual:'需核对官网弹窗',not_sent:'报价或配置变化，未提交'};
     el('orderDetails').textContent = [new Date(order.at*1000).toLocaleString(), order.model + ' × 1', order.center,
       '提交前报价 ¥' + order.quote.toFixed(2) + '/时', state[order.state], order.instance].filter(Boolean).join(' · ');
   }
@@ -76,9 +76,9 @@ function watch(w) {
     el('cards').append(p);
   }
   for (const r of w.rows) {
-    const item = node('div'), info = node('div'), link = node('a', '核对配置 ↗');
+    const item = node('div'), info = node('div'), link = node('a', '算力市场 ↗');
     item.className = 'offer';
-    info.append(node('b', r.center + ' · ' + r.name), node('p', r.cpu + ' vCPU · ' + (r.ram || '未知') + ' GB 内存 · 余 ' + r.count + ' 台'));
+    info.append(node('b', r.center + ' · ' + r.name), node('p', r.cpu + ' vCPU · ' + (r.ram || '未知') + ' GB 内存 · 可创建'));
     link.href = r.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
     item.append(info, node('b', '¥' + r.price.toFixed(2) + ' / 时'));
     if (!w.auto) item.append(link);
@@ -200,7 +200,7 @@ el('settings').onclick = () => {
     '只看 ' + current.target + ' × 1。绿色机房列有该卡型，可多选。点击灰色机房查看其他卡型。';
   for (const id of ['seconds','minimum','alert','clear','save','load']) el(id).disabled = current.active;
   el('loading').textContent = places.length ? '机房目录仅说明卡型，实际库存见主页。' :
-    '读取时使用钥匙串查询智川云。留空将监控全部机房。';
+    '通过 Orca 中已登录的算力市场读取。留空将监控全部机房。';
   el('models').textContent = '';
   showPlaces();
   el('drawer').showModal();

@@ -31,8 +31,7 @@
 <a href="https://gpuhome.cc/" target="_blank" rel="noopener noreferrer">智川云官网 ↗</a></div>
 <div id="cards"></div>
 <details id="help"><summary>首次配置与提醒</summary>
-<p>在 Mac 钥匙串中保存智川云凭证。使用项目快捷命令「GPU 凭证」或在项目终端执行下方命令，按系统提示输入。请勿在聊天中粘贴凭证。</p>
-<code>/usr/bin/security add-generic-password -U -s gpu-radar.gpuhome.cc -a workspace -w</code>
+<p>在 Orca 项目的快捷命令中选择「GPU 登录」，在智川云官网完成登录即可。工作台使用相同的 Orca 浏览器，自动读取算力市场页面。保持 Mac 唤醒及 Orca 运行。</p>
 <p>网页手动启动仅提醒。通过 GPU Radar 技能发出盯卡租用指令后，命中即提交一台按量订单。库存新增时尝试发送 macOS 本机通知，关闭标签页后仍可继续监控。请核实实际物理核、磁盘、镜像和订单总价。停止盯卡不会撤单或释放实例。</p>
 </details></div>
 <section class="box">
@@ -57,9 +56,9 @@
 <section>
 <b>筛选与提醒</b>
 <label>轮询间隔（秒）<input id="seconds" type="number" min="5" max="600" step="1" required></label>
-<label>每种配置最少空闲节点<input id="minimum" type="number" min="1" max="999" step="1" required></label>
+<input type="hidden" id="minimum" value="1">
 <label>macOS 到货提醒<input type="checkbox" id="alert"></label>
-<p>空闲节点表示当前库存。页面启动仅提醒，技能自动租用会在提交前复查整机报价。</p>
+<p>官网只显示可创建或到货提醒。页面启动仅提醒，技能自动租用会在提交前复查整机报价。</p>
 </section>
 <button id="save">保存配置</button>
 </dialog>
